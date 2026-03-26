@@ -1,10 +1,22 @@
 # AutoSoundSFX
 
-A Python desktop app that listens to microphone audio, detects spoken semantic patterns (via speech text matching), and plays configured sound effects.
+A Python desktop app that listens to microphone audio, detects spoken intents, and plays configured sound effects.
+
+## Detection modes
+The app supports two fast modes so you can choose precision or flexibility:
+
+1. **Semantic mode (recommended)**
+   - You provide example phrases for each intent.
+   - The app computes TF-IDF embeddings and uses cosine similarity to find the closest intent.
+   - Works better than pure regex for phrase variations while staying lightweight and fast.
+
+2. **Regex mode**
+   - You provide an explicit regex pattern.
+   - Useful for strict keyword triggers.
 
 ## Features
 - Live microphone transcription using an offline Vosk model.
-- Regex-based semantic intent detection (e.g., detect `alert|warning|danger`).
+- Two intent detection modes: semantic similarity and regex.
 - Intent-to-sound mapping.
 - Simple Tkinter desktop UI.
 
@@ -14,27 +26,22 @@ A Python desktop app that listens to microphone audio, detects spoken semantic p
    ```bash
    pip install -r requirements.txt
    ```
-3. Download a Vosk English model (example: `vosk-model-small-en-us-0.15`) from https://alphacephei.com/vosk/models.
-4. Place the model folder under `./models/` or update the model path in the app.
-5. Add at least one sound file (e.g., `./sounds/alert.wav`).
+3. Download a Vosk model (example: `vosk-model-small-en-us-0.15`) from https://alphacephei.com/vosk/models.
+4. Place the model under `./models/` or update the path in the UI.
+5. Add at least one sound file (example: `./sounds/alert.wav`).
 
 ## Run
 ```bash
 python app.py
 ```
 
-## How detection works
-- Audio from your microphone is transcribed in real time.
-- Each transcript chunk is checked against regex patterns you define.
-- When a pattern matches, the linked sound effect is played.
-- A short cooldown prevents repeated rapid triggers.
-
-## Example mapping
+## Example rule
 - Intent name: `alert`
-- Regex pattern: `(alert|warning|danger|help)`
+- Detection mode: `semantic`
+- Example phrases: `this is dangerous, warning situation, emergency alert, please help now`
 - Sound file: `./sounds/alert.wav`
 
 ## Notes
-- Your default microphone must be accessible from Python.
-- If playback/transcription fails, check terminal logs and the app status line.
-- Vosk model quality and microphone quality strongly impact detection accuracy.
+- Semantic mode is fast and local, but still depends on speech-to-text quality.
+- For best results, provide 3-8 varied example phrases per intent.
+- A cooldown prevents repeated rapid triggers from similar transcript chunks.

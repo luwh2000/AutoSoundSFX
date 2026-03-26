@@ -3,48 +3,120 @@ import queue
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import sounddevice as sd
-from playsound import playsound
-from vosk import KaldiRecognizer, Model
 import tkinter as tk
+from playsound import playsound
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 from tkinter import filedialog, messagebox, ttk
+from vosk import KaldiRecognizer, Model
 
 
 @dataclass
 class IntentRule:
     name: str
-    pattern: re.Pattern
+    mode: str  # "regex" or "semantic"
     sound_path: Path
+    pattern: Optional[re.Pattern] = None
+    examples: List[str] = field(default_factory=list)
 
 
 class SemanticSoundEngine:
-    """Maps recognized speech text to sound effects."""
+    """Maps recognized speech text to sound effects using regex or semantic similarity."""
 
     def __init__(self) -> None:
         self._rules: Dict[str, IntentRule] = {}
         self._last_trigger: Dict[str, float] = {}
-        self.cooldown_seconds = 1.5
+        self.cooldown_seconds = 1.2
+        self.semantic_threshold = 0.33
 
-    def add_rule(self, intent_name: str, phrase_pattern: str, sound_path: Path) -> None:
+        self._vectorizer: Optional[TfidfVectorizer] = None
+        self._semantic_examples: List[Tuple[str, str]] = []  # (intent_name, example_text)
+        self._semantic_matrix = None
+
+    def add_regex_rule(self, intent_name: str, phrase_pattern: str, sound_path: Path) -> None:
         self._rules[intent_name] = IntentRule(
             name=intent_name,
+            mode="regex",
             pattern=re.compile(phrase_pattern, re.IGNORECASE),
             sound_path=sound_path,
         )
 
-    def evaluate(self, text: str) -> Optional[IntentRule]:
+    def add_semantic_rule(self, intent_name: str, examples: Sequence[str], sound_path: Path) -> None:
+        cleaned = [text.strip() for text in examples if text.strip()]
+        if not cleaned:
+            raise ValueError("Semantic mode requires at least one example phrase.")
+
+        self._rules[intent_name] = IntentRule(
+            name=intent_name,
+            mode="semantic",
+            examples=cleaned,
+            sound_path=sound_path,
+        )
+        self._rebuild_semantic_index()
+
+    def _rebuild_semantic_index(self) -> None:
+        semantic_pairs: List[Tuple[str, str]] = []
         for rule in self._rules.values():
-            if rule.pattern.search(text):
-                now = time.time()
-                if now - self._last_trigger.get(rule.name, 0) < self.cooldown_seconds:
+            if rule.mode == "semantic":
+                semantic_pairs.extend((rule.name, sample) for sample in rule.examples)
+
+        self._semantic_examples = semantic_pairs
+        if not semantic_pairs:
+            self._vectorizer = None
+            self._semantic_matrix = None
+            return
+
+        corpus = [sample for _, sample in semantic_pairs]
+        self._vectorizer = TfidfVectorizer(ngram_range=(1, 2), lowercase=True)
+        self._semantic_matrix = self._vectorizer.fit_transform(corpus)
+
+    def evaluate(self, text: str) -> Optional[IntentRule]:
+        text = text.strip()
+        if not text:
+            return None
+
+        # Fast pass for regex rules.
+        for rule in self._rules.values():
+            if rule.mode == "regex" and rule.pattern and rule.pattern.search(text):
+                if self._is_on_cooldown(rule.name):
                     return None
-                self._last_trigger[rule.name] = now
+                self._last_trigger[rule.name] = time.time()
                 return rule
-        return None
+
+        # Semantic pass via TF-IDF cosine similarity against rule examples.
+        semantic_match = self._semantic_match(text)
+        if semantic_match is None:
+            return None
+
+        intent_name, score = semantic_match
+        if score < self.semantic_threshold:
+            return None
+        if self._is_on_cooldown(intent_name):
+            return None
+
+        self._last_trigger[intent_name] = time.time()
+        return self._rules[intent_name]
+
+    def _semantic_match(self, text: str) -> Optional[Tuple[str, float]]:
+        if not self._vectorizer or self._semantic_matrix is None or not self._semantic_examples:
+            return None
+
+        text_vec = self._vectorizer.transform([text])
+        sims = cosine_similarity(text_vec, self._semantic_matrix).ravel()
+        if sims.size == 0:
+            return None
+
+        best_index = int(sims.argmax())
+        intent_name, _ = self._semantic_examples[best_index]
+        return intent_name, float(sims[best_index])
+
+    def _is_on_cooldown(self, intent_name: str) -> bool:
+        return (time.time() - self._last_trigger.get(intent_name, 0)) < self.cooldown_seconds
 
     @staticmethod
     def play(rule: IntentRule) -> None:
@@ -56,9 +128,7 @@ class SemanticSoundEngine:
 class LiveSpeechRecognizer:
     def __init__(self, model_path: Path, sample_rate: int = 16000) -> None:
         if not model_path.exists():
-            raise FileNotFoundError(
-                f"Model folder not found at {model_path}. Download a Vosk model first."
-            )
+            raise FileNotFoundError(f"Model folder not found at {model_path}")
         self._model = Model(str(model_path))
         self._recognizer = KaldiRecognizer(self._model, sample_rate)
         self._sample_rate = sample_rate
@@ -104,8 +174,10 @@ class SoundDeskApp:
         self.worker: Optional[threading.Thread] = None
 
         self.model_path = tk.StringVar(value="./models/vosk-model-small-en-us-0.15")
-        self.pattern_text = tk.StringVar(value=r"(alert|warning|danger)")
         self.intent_name = tk.StringVar(value="alert")
+        self.mode = tk.StringVar(value="semantic")
+        self.pattern_text = tk.StringVar(value=r"(alert|warning|danger)")
+        self.example_text = tk.StringVar(value="this is dangerous, warning situation, emergency alert")
         self.sound_file = tk.StringVar(value="./sounds/alert.wav")
         self.status = tk.StringVar(value="Idle")
         self.transcript = tk.StringVar(value="")
@@ -117,26 +189,32 @@ class SoundDeskApp:
         frame.grid(sticky="nsew")
 
         ttk.Label(frame, text="Vosk model folder").grid(row=0, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.model_path, width=45).grid(row=0, column=1, sticky="ew")
+        ttk.Entry(frame, textvariable=self.model_path, width=48).grid(row=0, column=1, columnspan=2, sticky="ew")
 
         ttk.Label(frame, text="Intent name").grid(row=1, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.intent_name).grid(row=1, column=1, sticky="ew")
+        ttk.Entry(frame, textvariable=self.intent_name).grid(row=1, column=1, columnspan=2, sticky="ew")
 
-        ttk.Label(frame, text="Regex pattern").grid(row=2, column=0, sticky="w")
-        ttk.Entry(frame, textvariable=self.pattern_text).grid(row=2, column=1, sticky="ew")
+        ttk.Label(frame, text="Detection mode").grid(row=2, column=0, sticky="w")
+        mode_box = ttk.Combobox(frame, textvariable=self.mode, values=["semantic", "regex"], state="readonly")
+        mode_box.grid(row=2, column=1, columnspan=2, sticky="ew")
 
-        ttk.Label(frame, text="Sound file").grid(row=3, column=0, sticky="w")
-        sound_entry = ttk.Entry(frame, textvariable=self.sound_file, width=45)
-        sound_entry.grid(row=3, column=1, sticky="ew")
-        ttk.Button(frame, text="Browse", command=self._select_sound).grid(row=3, column=2, padx=5)
+        ttk.Label(frame, text="Regex pattern (regex mode)").grid(row=3, column=0, sticky="w")
+        ttk.Entry(frame, textvariable=self.pattern_text).grid(row=3, column=1, columnspan=2, sticky="ew")
 
-        ttk.Button(frame, text="Add mapping", command=self._add_rule).grid(row=4, column=0, pady=10)
-        ttk.Button(frame, text="Start listening", command=self.start).grid(row=4, column=1, sticky="w")
-        ttk.Button(frame, text="Stop", command=self.stop).grid(row=4, column=1, sticky="e")
+        ttk.Label(frame, text="Example phrases (semantic mode)").grid(row=4, column=0, sticky="w")
+        ttk.Entry(frame, textvariable=self.example_text).grid(row=4, column=1, columnspan=2, sticky="ew")
 
-        ttk.Label(frame, textvariable=self.status, foreground="blue").grid(row=5, column=0, columnspan=3, sticky="w")
-        ttk.Label(frame, text="Last transcript").grid(row=6, column=0, sticky="w")
-        ttk.Label(frame, textvariable=self.transcript, wraplength=480).grid(row=6, column=1, columnspan=2, sticky="w")
+        ttk.Label(frame, text="Sound file").grid(row=5, column=0, sticky="w")
+        ttk.Entry(frame, textvariable=self.sound_file, width=48).grid(row=5, column=1, sticky="ew")
+        ttk.Button(frame, text="Browse", command=self._select_sound).grid(row=5, column=2, padx=5)
+
+        ttk.Button(frame, text="Add mapping", command=self._add_rule).grid(row=6, column=0, pady=10)
+        ttk.Button(frame, text="Start listening", command=self.start).grid(row=6, column=1, sticky="w")
+        ttk.Button(frame, text="Stop", command=self.stop).grid(row=6, column=2, sticky="e")
+
+        ttk.Label(frame, textvariable=self.status, foreground="blue").grid(row=7, column=0, columnspan=3, sticky="w")
+        ttk.Label(frame, text="Last transcript").grid(row=8, column=0, sticky="w")
+        ttk.Label(frame, textvariable=self.transcript, wraplength=560).grid(row=8, column=1, columnspan=2, sticky="w")
 
         frame.columnconfigure(1, weight=1)
 
@@ -146,17 +224,26 @@ class SoundDeskApp:
             self.sound_file.set(path)
 
     def _add_rule(self) -> None:
+        intent_name = self.intent_name.get().strip()
+        sound_path = Path(self.sound_file.get().strip())
+        if not intent_name:
+            messagebox.showerror("Invalid mapping", "Intent name is required.")
+            return
+
         try:
-            self.engine.add_rule(
-                intent_name=self.intent_name.get().strip(),
-                phrase_pattern=self.pattern_text.get().strip(),
-                sound_path=Path(self.sound_file.get().strip()),
-            )
+            if self.mode.get() == "regex":
+                self.engine.add_regex_rule(intent_name, self.pattern_text.get().strip(), sound_path)
+            else:
+                examples = [part.strip() for part in self.example_text.get().split(",")]
+                self.engine.add_semantic_rule(intent_name, examples, sound_path)
         except re.error as exc:
             messagebox.showerror("Invalid regex", str(exc))
             return
+        except ValueError as exc:
+            messagebox.showerror("Invalid semantic examples", str(exc))
+            return
 
-        self.status.set(f"Rule added: {self.intent_name.get()} => {self.sound_file.get()}")
+        self.status.set(f"Rule added ({self.mode.get()}): {intent_name} -> {sound_path}")
 
     def _on_text(self, text: str) -> None:
         self.root.after(0, self.transcript.set, text)
@@ -167,7 +254,7 @@ class SoundDeskApp:
         def _play() -> None:
             try:
                 SemanticSoundEngine.play(match)
-                self.root.after(0, self.status.set, f"Triggered: {match.name}")
+                self.root.after(0, self.status.set, f"Triggered: {match.name} [{match.mode}]")
             except Exception as exc:  # noqa: BLE001
                 self.root.after(0, self.status.set, f"Playback error: {exc}")
 
